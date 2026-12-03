@@ -3,9 +3,11 @@ import logging
 import requests
 import json
 import threading
+import weakref
+from urllib.parse import urlsplit
 import urllib3
 
-from .const import DEFAULT_TIMEOUT
+from .const import CLOSE_LOCK_TIMEOUT, DEFAULT_TIMEOUT
 
 # Désactiver les avertissements SSL
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -14,16 +16,42 @@ _LOGGER = logging.getLogger(__name__)
 
 # Un verrou par hôte de box, partagé par TOUTES les instances du client
 # (entrée de config, entrées dupliquées, config flow) : la box ne supporte
-# pas deux requêtes simultanées, d'où qu'elles viennent.
-_HOST_LOCKS: dict[str, threading.Lock] = {}
+# pas deux requêtes simultanées, d'où qu'elles viennent. Dictionnaire à
+# références faibles : le verrou d'un hôte disparaît quand plus aucun client
+# ne l'utilise.
+_HOST_LOCKS: "weakref.WeakValueDictionary[str, threading.Lock]" = (
+    weakref.WeakValueDictionary()
+)
 _HOST_LOCKS_GUARD = threading.Lock()
+
+
+def normalize_host(host):
+    """Canonical key of a box: no scheme, lower case, no path, no default port 80.
+
+    "192.0.2.1", "HTTP://192.0.2.1:80/" and " 192.0.2.1/ " give the same key.
+    """
+    raw = str(host).strip().lower()
+    parts = urlsplit(raw if "://" in raw else f"//{raw}")
+    name = parts.hostname
+    if not name:
+        return raw.strip("/")
+    if ":" in name:  # IPv6
+        name = f"[{name}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    return name if port in (None, 80) else f"{name}:{port}"
 
 
 def _lock_for_host(host):
     """Return the process-wide lock serializing every request to this box."""
-    key = str(host).strip().lower()
+    key = normalize_host(host)
     with _HOST_LOCKS_GUARD:
-        return _HOST_LOCKS.setdefault(key, threading.Lock())
+        lock = _HOST_LOCKS.get(key)
+        if lock is None:
+            lock = _HOST_LOCKS[key] = threading.Lock()
+        return lock
 
 
 class CalypsHomeError(Exception):
@@ -42,13 +70,14 @@ class CalypsHomeAPI:
             password: Password
         """
         self.host = host
-        self.base_url = f"http://{host}"
+        netloc = normalize_host(host)
+        self.base_url = f"http://{netloc}"
         self.login = login
         self.password = password
 
         # Authentication cookies
         self.cookies = {
-            "_server": f"http://{host}",
+            "_server": self.base_url,
             "_login": login,
             "_password": password
         }
@@ -63,10 +92,27 @@ class CalypsHomeAPI:
         self._closed = False
 
     def close(self):
-        """Wait for the request in flight, then close the session for good."""
-        with self._lock:
+        """Close the session for good, never waiting longer than CLOSE_LOCK_TIMEOUT.
+
+        Waits for the request in flight; past the timeout the session is closed
+        anyway (the request in flight then fails on its own).
+        """
+        if self._closed:
+            return
+        # Lu à l'appel (et non à l'import) pour pouvoir être ajusté.
+        acquired = self._lock.acquire(timeout=CLOSE_LOCK_TIMEOUT)
+        try:
             self._closed = True
+            if not acquired:
+                _LOGGER.warning(
+                    "Calyps'HOME request still running after %ss: closing the "
+                    "session anyway",
+                    CLOSE_LOCK_TIMEOUT,
+                )
             self.session.close()
+        finally:
+            if acquired:
+                self._lock.release()
 
     def get_objects(self):
         """Get list of all objects (shutters, etc.).

@@ -1,14 +1,21 @@
 """Regressions found by the Codex review of the shared coordinator."""
 import asyncio
+import gc
+import time
 from datetime import timedelta
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
-from custom_components.calypshome.api import CalypsHomeAPI, CalypsHomeError
+from custom_components.calypshome import api as api_module
+from custom_components.calypshome.api import (
+    CalypsHomeAPI,
+    CalypsHomeError,
+    normalize_host,
+)
 from custom_components.calypshome.config_flow import validate_input
 from custom_components.calypshome.const import (
     COMMAND_REFRESH_DELAY,
@@ -78,7 +85,11 @@ async def test_reads_never_overlap(hass, box):  # noqa: F811
     assert box.max_active == 1
 
 
-async def test_config_flow_shares_the_host_lock_with_commands(hass, box):  # noqa: F811
+@pytest.mark.parametrize(
+    "host",
+    ["192.0.2.1", "http://192.0.2.1:80/", " HTTP://192.0.2.1/ ", "192.0.2.1:80"],
+)
+async def test_config_flow_shares_the_host_lock_with_commands(hass, box, host):  # noqa: F811
     await _setup(hass)
     ids = hass.states.async_entity_ids("cover")
     box.hold_commands = True
@@ -87,7 +98,7 @@ async def test_config_flow_shares_the_host_lock_with_commands(hass, box):  # noq
 
     flow = hass.async_create_task(
         validate_input(
-            hass, {"host": "192.0.2.1", "login": "a@a.aa", "password": "x"}
+            hass, {"host": host, "login": "a@a.aa", "password": "x"}
         )
     )
     await asyncio.sleep(0.2)
@@ -96,6 +107,24 @@ async def test_config_flow_shares_the_host_lock_with_commands(hass, box):  # noq
     await task
     assert (await flow)["title"].startswith("Calyps'HOME")
     assert box.max_active == 1
+
+
+def test_host_is_normalized_for_the_lock_key():
+    same = ["192.0.2.1", "http://192.0.2.1:80/", "HTTP://192.0.2.1/", " 192.0.2.1:80 "]
+    assert {normalize_host(h) for h in same} == {"192.0.2.1"}
+    locks = {CalypsHomeAPI(h, "l", "p")._lock for h in same}
+    assert len(locks) == 1
+    assert normalize_host("http://Box.Local:8080/") == "box.local:8080"
+    assert normalize_host("192.0.2.1:8080") != normalize_host("192.0.2.1")
+    assert CalypsHomeAPI("http://192.0.2.1:80/", "l", "p").base_url == "http://192.0.2.1"
+
+
+def test_host_lock_is_purged_when_unused():
+    api = CalypsHomeAPI("192.0.2.77", "l", "p")
+    assert "192.0.2.77" in api_module._HOST_LOCKS
+    del api
+    gc.collect()
+    assert "192.0.2.77" not in api_module._HOST_LOCKS
 
 
 def test_lock_is_shared_per_host_only():
@@ -171,3 +200,109 @@ async def test_empty_shutter_list_is_valid(hass, box):  # noqa: F811
     entry = await _setup(hass)
     assert entry.state is ConfigEntryState.LOADED
     assert hass.states.async_entity_ids("cover") == []
+
+
+async def test_periodic_cycle_during_command_is_skipped(hass, box):  # noqa: F811
+    """A cycle falling while a command runs must not read (nor queue a read)."""
+    await _setup(hass)
+    ids = hass.states.async_entity_ids("cover")
+    assert box.reads == 1
+
+    box.hold_commands = True
+    task = _set_position(hass, ids[0], 60)
+    await _until(box.entered.is_set)
+    await _tick(hass, SCAN_INTERVAL_SECONDS + 1)  # le cycle périodique tombe ici
+    await asyncio.sleep(0.2)
+    assert box.reads == 1  # sauté, pas mis en file derrière la commande
+    box.release.set()
+    await task
+    await hass.async_block_till_done()
+    assert box.reads == 1  # et pas rattrapé tout de suite
+
+    await _tick(hass, COMMAND_REFRESH_DELAY + 1)  # une seule lecture, après la rafale
+    await hass.async_block_till_done()
+    assert box.reads == 2
+    assert box.max_active == 1
+
+
+async def test_cancelled_command_arms_refresh_only_after_http_ends(hass, box):  # noqa: F811
+    await _setup(hass)
+    ids = hass.states.async_entity_ids("cover")
+    box.hold_commands = True
+    task = _set_position(hass, ids[0], 60)
+    await _until(box.entered.is_set)
+
+    task.cancel()  # l'appelant part, la requête HTTP continue dans son thread
+    await asyncio.gather(task, return_exceptions=True)
+    await _tick(hass, COMMAND_REFRESH_DELAY + 1)
+    await asyncio.sleep(0.2)
+    assert box.reads == 1  # rien n'est armé tant que la requête n'a pas fini
+
+    box.release.set()
+    await _until(lambda: box.events[-1] == "command-done")
+    await asyncio.sleep(0.1)
+    await _tick(hass, COMMAND_REFRESH_DELAY + 1)
+    await hass.async_block_till_done()
+    assert box.reads == 2  # armé après la fin réelle, une seule lecture
+    assert box.max_active == 1
+
+
+async def test_unload_is_bounded_and_forces_the_close(hass, box):  # noqa: F811
+    entry = await _setup(hass)
+    coordinator_ref = hass.data[DOMAIN][entry.entry_id]
+    api = coordinator_ref.api
+    api.session.close = MagicMock(wraps=api.session.close)
+    ids = hass.states.async_entity_ids("cover")
+
+    box.hold_commands = True
+    task = _set_position(hass, ids[0], 40)
+    await _until(box.entered.is_set)
+
+    started = time.monotonic()
+    with patch.object(api_module, "CLOSE_LOCK_TIMEOUT", 0.3):
+        assert await hass.config_entries.async_unload(entry.entry_id)
+    assert time.monotonic() - started < 3  # borné, bien en dessous des 10 s de HA
+    # True seulement après la fermeture, alors que la requête tourne encore
+    api.session.close.assert_called_once()
+    assert not box.release.is_set()
+    assert entry.state is ConfigEntryState.NOT_LOADED
+
+    # La fin de la requête ne réarme aucun minuteur : plus aucune lecture.
+    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id) or coordinator_ref
+    box.release.set()
+    await task
+    await hass.async_block_till_done()
+    assert coordinator._delayed_refresh is None  # aucun minuteur réarmé
+    await _tick(hass, SCAN_INTERVAL_SECONDS + COMMAND_REFRESH_DELAY + 1)
+    await hass.async_block_till_done()
+    assert box.reads == 1
+    api.session.close.assert_called_once()
+
+
+async def test_failed_setup_closes_the_session_once(hass, box):  # noqa: F811
+    box.payload = {}
+    closes = []
+    real_close = CalypsHomeAPI.close
+
+    def counting_close(self):
+        closes.append(self)
+        return real_close(self)
+
+    with patch.object(CalypsHomeAPI, "close", counting_close):
+        entry = await _setup(hass)
+        assert entry.state is ConfigEntryState.SETUP_RETRY
+        await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+    assert len(closes) == 1
+
+
+async def test_async_unload_entry_returns_true_only_after_close(hass, box):  # noqa: F811
+    """Called directly (no HA on_unload hook): the close happens before True."""
+    from custom_components.calypshome import async_unload_entry
+
+    entry = await _setup(hass)
+    api = hass.data[DOMAIN][entry.entry_id].api
+    api.session.close = MagicMock(wraps=api.session.close)
+    assert await async_unload_entry(hass, entry)
+    api.session.close.assert_called_once()
+    assert DOMAIN not in hass.data or entry.entry_id not in hass.data[DOMAIN]

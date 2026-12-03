@@ -1,6 +1,7 @@
 """Shared data coordinator for Calyps'HOME."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import timedelta
 from typing import Any
@@ -35,9 +36,17 @@ class CalypsHomeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self.api = api
         self._delayed_refresh: CALLBACK_TYPE | None = None
         self._commands_in_flight = 0
+        self._stopping = False
+        self._shutdown_task: asyncio.Future | None = None
 
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
         """Fetch every shutter in a single request."""
+        if self._commands_in_flight and self.data is not None:
+            # Un cycle qui tombe pendant une commande est sauté (pas de lecture
+            # en plus) : command_finished() arme la lecture qui suit la rafale.
+            _LOGGER.debug("Command in flight: periodic read skipped")
+            return self.data
+
         try:
             objects = await self.hass.async_add_executor_job(self.api.get_objects)
         except CalypsHomeError as err:
@@ -65,7 +74,7 @@ class CalypsHomeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._cancel_delayed_refresh()
 
     def command_finished(self) -> None:
-        """Arm ONE refresh once the last command in flight has finished."""
+        """Arm ONE refresh once the last command has REALLY finished (HTTP done)."""
         self._commands_in_flight = max(0, self._commands_in_flight - 1)
         if self._commands_in_flight == 0:
             self.schedule_command_refresh()
@@ -78,6 +87,8 @@ class CalypsHomeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     def schedule_command_refresh(self) -> None:
         """Schedule ONE refresh after a command (re-arming replaces the pending one)."""
         self._cancel_delayed_refresh()
+        if self._stopping:
+            return  # déchargement en cours : jamais de réarmement
 
         async def _refresh(_now: Any) -> None:
             self._delayed_refresh = None
@@ -88,9 +99,21 @@ class CalypsHomeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         )
 
     async def async_shutdown(self) -> None:
-        """Cancel the pending delayed refresh and stop the coordinator."""
+        """Stop for good: cancel the timer, wait (bounded) for the request, close.
+
+        Idempotent and safe to call several times (unload, then HA's own
+        on_unload hook, or setup failure): the work is done once and every
+        caller returns only after it is finished.
+        """
+        self._stopping = True
         self._cancel_delayed_refresh()
+        if self._shutdown_task is None:
+            self._shutdown_task = asyncio.ensure_future(self._async_stop())
+        await asyncio.shield(self._shutdown_task)
+
+    async def _async_stop(self) -> None:
         await super().async_shutdown()
-        # Attend la requête en cours (verrou par hôte) puis ferme la session :
-        # un rechargement ne peut pas chevaucher une requête de l'ancienne entrée.
+        self._cancel_delayed_refresh()
+        # Attend la requête en cours (au plus CLOSE_LOCK_TIMEOUT, puis ferme de
+        # force) : un rechargement ne chevauche pas une requête de l'ancienne entrée.
         await self.hass.async_add_executor_job(self.api.close)

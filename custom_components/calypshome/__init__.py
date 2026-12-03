@@ -43,10 +43,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
     if unload_ok:
-        # Le coordinateur s'arrête (annulation du rafraîchissement, attente de la
-        # requête en cours, fermeture de la session) via async_on_unload, que
-        # async_config_entry_first_refresh a enregistré : pas d'appel en double.
-        hass.data[DOMAIN].pop(entry.entry_id, None)
+        # On ne rend True qu'APRÈS l'arrêt du coordinateur : timer annulé, requête
+        # en cours attendue (bornée) puis session fermée. Idempotent : le hook
+        # on_unload de HA, appelé ensuite, ne referme rien.
+        coordinator = hass.data[DOMAIN].pop(entry.entry_id)
+        await coordinator.async_shutdown()
 
     return unload_ok
-

@@ -1,4 +1,5 @@
 """Support for Calyps'HOME covers."""
+import asyncio
 import logging
 from typing import Any
 
@@ -163,15 +164,23 @@ class CalypsHomeCover(CoordinatorEntity[CalypsHomeCoordinator], CoverEntity):
             self._apply_shutter(shutter)
         self.async_write_ha_state()
 
+    def _command_job_done(self, job: "asyncio.Future") -> None:
+        """Runs when the HTTP request really ended (even if the caller was cancelled)."""
+        if not job.cancelled():
+            job.exception()  # évite « exception never retrieved » si l'appelant est parti
+        self.coordinator.command_finished()
+
     async def _async_send(self, func, *args) -> None:
         """Send a command, then schedule ONE shared refresh of the coordinator."""
         # Tant qu'une commande tourne ou attend le verrou, aucun rafraîchissement
         # ne part ; un seul est armé quand la rafale est terminée.
         self.coordinator.command_started()
-        try:
-            ok = await self.hass.async_add_executor_job(func, self._device_id, *args)
-        finally:
-            self.coordinator.command_finished()
+        # Le travail part dans un thread qu'on ne peut pas annuler : le futur est
+        # protégé, et la commande n'est « terminée » (donc le rafraîchissement
+        # armé) qu'à la fin RÉELLE de la requête HTTP, même si l'appelant est annulé.
+        job = self.hass.async_add_executor_job(func, self._device_id, *args)
+        job.add_done_callback(self._command_job_done)
+        ok = await asyncio.shield(job)
         if not ok:
             self._attr_is_opening = False
             self._attr_is_closing = False

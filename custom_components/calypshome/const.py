@@ -19,3 +19,7 @@ SCAN_INTERVAL_SECONDS = 30
 # Délai avant l'unique rafraîchissement qui suit une commande (laisse le volet démarrer).
 COMMAND_REFRESH_DELAY = 5
 
+
+# Fermeture de session au déchargement : attente max. du verrou (HA coupe le
+# déchargement à 10 s), puis fermeture forcée.
+CLOSE_LOCK_TIMEOUT = 5
