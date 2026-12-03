@@ -2,7 +2,6 @@
 import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryNotReady
 
 from .const import DOMAIN, CONF_HOST, CONF_LOGIN, CONF_PASSWORD
 
@@ -15,24 +14,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Calyps'HOME from a config entry."""
     # Import ici pour éviter le blocage au chargement du module
     from .api import CalypsHomeAPI
+    from .coordinator import CalypsHomeCoordinator
 
-    host = entry.data[CONF_HOST]
-    login = entry.data[CONF_LOGIN]
-    password = entry.data[CONF_PASSWORD]
+    api = CalypsHomeAPI(
+        entry.data[CONF_HOST], entry.data[CONF_LOGIN], entry.data[CONF_PASSWORD]
+    )
+    coordinator = CalypsHomeCoordinator(hass, entry, api)
 
-    api = CalypsHomeAPI(host, login, password)
-
-    # Test de connexion
-    try:
-        objects = await hass.async_add_executor_job(api.get_objects)
-        if objects is None:
-            raise ConfigEntryNotReady("Unable to connect to Calyps'HOME")
-    except Exception as err:
-        _LOGGER.error("Error connecting to Calyps'HOME: %s", err)
-        raise ConfigEntryNotReady from err
+    # Première lecture : lève ConfigEntryNotReady (retry espacé par HA) si la box ne répond pas.
+    await coordinator.async_config_entry_first_refresh()
 
     hass.data.setdefault(DOMAIN, {})
-    hass.data[DOMAIN][entry.entry_id] = api
+    hass.data[DOMAIN][entry.entry_id] = coordinator
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
@@ -44,7 +37,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
     if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id)
+        coordinator = hass.data[DOMAIN].pop(entry.entry_id)
+        await coordinator.async_shutdown()
 
     return unload_ok
 

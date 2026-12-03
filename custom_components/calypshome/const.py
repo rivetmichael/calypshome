@@ -9,5 +9,13 @@ CONF_PASSWORD = "password"
 
 # Defaults
 DEFAULT_NAME = "Calyps'HOME"
-DEFAULT_TIMEOUT = 10
+
+# Un seul timeout court : la box (RT5350) est lente et fragile.
+DEFAULT_TIMEOUT = 5
+
+# Intervalle de lecture partagée de tous les objets (une seule requête par cycle).
+SCAN_INTERVAL_SECONDS = 30
+
+# Délai avant l'unique rafraîchissement qui suit une commande (laisse le volet démarrer).
+COMMAND_REFRESH_DELAY = 5
 
