@@ -34,6 +34,7 @@ class CalypsHomeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         )
         self.api = api
         self._delayed_refresh: CALLBACK_TYPE | None = None
+        self._commands_in_flight = 0
 
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
         """Fetch every shutter in a single request."""
@@ -43,19 +44,40 @@ class CalypsHomeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             # Journalisé une seule fois par le coordinateur (pas par entité).
             raise UpdateFailed(str(err)) from err
 
-        if not isinstance(objects, dict):
-            raise UpdateFailed("Unexpected answer from Calyps'HOME")
+        # Réponse vide, null ou mal formée : échec (relance gérée par le
+        # coordinateur, ConfigEntryNotReady au démarrage), jamais « 0 volet ».
+        items = objects.get("objects") if isinstance(objects, dict) else None
+        if not isinstance(items, list):
+            raise UpdateFailed("Unexpected answer from Calyps'HOME (no objects list)")
 
         return {
             obj["id"]: obj
-            for obj in objects.get("objects", [])
-            if obj.get("type") == "Rolling_Shutter" and obj.get("id")
+            for obj in items
+            if isinstance(obj, dict)
+            and obj.get("type") == "Rolling_Shutter"
+            and isinstance(obj.get("id"), str)
+            and obj["id"]
         }
+
+    def command_started(self) -> None:
+        """Mark a command as running: no refresh may fire until the burst is over."""
+        self._commands_in_flight += 1
+        self._cancel_delayed_refresh()
+
+    def command_finished(self) -> None:
+        """Arm ONE refresh once the last command in flight has finished."""
+        self._commands_in_flight = max(0, self._commands_in_flight - 1)
+        if self._commands_in_flight == 0:
+            self.schedule_command_refresh()
+
+    def _cancel_delayed_refresh(self) -> None:
+        if self._delayed_refresh is not None:
+            self._delayed_refresh()
+            self._delayed_refresh = None
 
     def schedule_command_refresh(self) -> None:
         """Schedule ONE refresh after a command (re-arming replaces the pending one)."""
-        if self._delayed_refresh is not None:
-            self._delayed_refresh()
+        self._cancel_delayed_refresh()
 
         async def _refresh(_now: Any) -> None:
             self._delayed_refresh = None
@@ -67,7 +89,8 @@ class CalypsHomeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
     async def async_shutdown(self) -> None:
         """Cancel the pending delayed refresh and stop the coordinator."""
-        if self._delayed_refresh is not None:
-            self._delayed_refresh()
-            self._delayed_refresh = None
+        self._cancel_delayed_refresh()
         await super().async_shutdown()
+        # Attend la requête en cours (verrou par hôte) puis ferme la session :
+        # un rechargement ne peut pas chevaucher une requête de l'ancienne entrée.
+        await self.hass.async_add_executor_job(self.api.close)

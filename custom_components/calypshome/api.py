@@ -12,6 +12,19 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 _LOGGER = logging.getLogger(__name__)
 
+# Un verrou par hôte de box, partagé par TOUTES les instances du client
+# (entrée de config, entrées dupliquées, config flow) : la box ne supporte
+# pas deux requêtes simultanées, d'où qu'elles viennent.
+_HOST_LOCKS: dict[str, threading.Lock] = {}
+_HOST_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_for_host(host):
+    """Return the process-wide lock serializing every request to this box."""
+    key = str(host).strip().lower()
+    with _HOST_LOCKS_GUARD:
+        return _HOST_LOCKS.setdefault(key, threading.Lock())
+
 
 class CalypsHomeError(Exception):
     """Raised when the Calyps'HOME box cannot be queried."""
@@ -45,29 +58,46 @@ class CalypsHomeAPI:
 
         # Le serveur HTTP embarqué de la box ne supporte pas les requêtes
         # concurrentes : toutes les requêtes (lecture et commandes) sont
-        # sérialisées par ce verrou, sur une seule session réutilisée.
-        self._lock = threading.Lock()
+        # sérialisées par ce verrou (partagé par hôte), sur une seule session.
+        self._lock = _lock_for_host(host)
+        self._closed = False
+
+    def close(self):
+        """Wait for the request in flight, then close the session for good."""
+        with self._lock:
+            self._closed = True
+            self.session.close()
 
     def get_objects(self):
         """Get list of all objects (shutters, etc.).
 
         Raises:
-            CalypsHomeError: if the box is unreachable or answers garbage.
+            CalypsHomeError: if the box is unreachable or answers garbage
+            (anything but a JSON object holding an "objects" list).
         """
         url = f"{self.base_url}/m?a=getObjects"
 
         try:
             with self._lock:
+                if self._closed:
+                    raise CalypsHomeError("Client closed")
                 response = self.session.post(
                     url,
                     headers={"Accept": "application/json"},
                     verify=False,
                     timeout=DEFAULT_TIMEOUT,
+                    allow_redirects=False,
                 )
                 response.raise_for_status()
-                return response.json()
+                payload = response.json()
         except (requests.exceptions.RequestException, ValueError) as err:
             raise CalypsHomeError(f"Error getting objects: {err}") from err
+
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("objects"), list
+        ):
+            raise CalypsHomeError("Unexpected answer from Calyps'HOME (no objects list)")
+        return payload
 
     def send_action(self, device_id, action, args=None):
         """Send an action to a device.
@@ -91,12 +121,16 @@ class CalypsHomeAPI:
 
         try:
             with self._lock:
+                if self._closed:
+                    _LOGGER.error("Error sending action: client closed")
+                    return False
                 response = self.session.post(
                     url,
                     data=data,
                     headers={"Content-Type": "application/x-www-form-urlencoded"},
                     verify=False,
                     timeout=DEFAULT_TIMEOUT,
+                    allow_redirects=False,
                 )
 
             if response.status_code == 200:

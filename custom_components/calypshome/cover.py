@@ -165,7 +165,13 @@ class CalypsHomeCover(CoordinatorEntity[CalypsHomeCoordinator], CoverEntity):
 
     async def _async_send(self, func, *args) -> None:
         """Send a command, then schedule ONE shared refresh of the coordinator."""
-        ok = await self.hass.async_add_executor_job(func, self._device_id, *args)
+        # Tant qu'une commande tourne ou attend le verrou, aucun rafraîchissement
+        # ne part ; un seul est armé quand la rafale est terminée.
+        self.coordinator.command_started()
+        try:
+            ok = await self.hass.async_add_executor_job(func, self._device_id, *args)
+        finally:
+            self.coordinator.command_finished()
         if not ok:
             self._attr_is_opening = False
             self._attr_is_closing = False
@@ -173,7 +179,6 @@ class CalypsHomeCover(CoordinatorEntity[CalypsHomeCoordinator], CoverEntity):
             raise HomeAssistantError(
                 f"Command to {self._attr_name} failed (Calyps'HOME unreachable)"
             )
-        self.coordinator.schedule_command_refresh()
 
     async def async_open_cover(self, **kwargs: Any) -> None:
         """Open the cover."""

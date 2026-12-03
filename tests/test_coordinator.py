@@ -1,4 +1,5 @@
 """The box must see ONE read request per cycle, whatever the number of covers."""
+import threading
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
@@ -43,17 +44,42 @@ class FakeBox:
         self.commands = []
         self.down = False
         self.level = 50
+        self.payload = None  # remplace la réponse de getObjects si défini
+        # Une box qui n'accepte qu'une requête à la fois : on mesure la concurrence.
+        self.active = 0
+        self.max_active = 0
+        self._guard = threading.Lock()
+        # Commandes bloquantes : `entered` signale l'entrée, `release` la sortie.
+        self.hold_commands = False
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.events = []
 
     def post(self, url, **kwargs):
-        if self.down:
-            raise requests.exceptions.ConnectionError("box down")
-        resp = MagicMock(status_code=200)
-        if "a=getObjects" in url:
-            self.reads += 1
-            resp.json.return_value = _objects(self.level)
-        else:
-            self.commands.append(kwargs["data"])
-        return resp
+        with self._guard:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        try:
+            if self.down:
+                raise requests.exceptions.ConnectionError("box down")
+            resp = MagicMock(status_code=200)
+            if "a=getObjects" in url:
+                self.reads += 1
+                self.events.append("read")
+                resp.json.return_value = (
+                    self.payload if self.payload is not None else _objects(self.level)
+                )
+            else:
+                self.commands.append(kwargs["data"])
+                self.events.append("command")
+                if self.hold_commands:
+                    self.entered.set()
+                    assert self.release.wait(10), "test never released the command"
+                self.events.append("command-done")
+            return resp
+        finally:
+            with self._guard:
+                self.active -= 1
 
 
 @pytest.fixture

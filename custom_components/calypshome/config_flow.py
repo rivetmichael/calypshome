@@ -30,14 +30,15 @@ async def validate_input(hass: HomeAssistant, data: dict) -> dict[str, str]:
 
     api = CalypsHomeAPI(data[CONF_HOST], data[CONF_LOGIN], data[CONF_PASSWORD])
 
-    # Test connection
+    # Test connection (même verrou par hôte que l'entrée active : jamais
+    # deux requêtes simultanées vers la box). get_objects valide la réponse.
     try:
-        objects = await hass.async_add_executor_job(api.get_objects)
-        if objects is None:
-            raise Exception("Unable to connect")
+        await hass.async_add_executor_job(api.get_objects)
     except Exception as err:
         _LOGGER.error("Error connecting to Calyps'HOME: %s", err)
         raise
+    finally:
+        await hass.async_add_executor_job(api.close)
 
     # Return info that you want to store in the config entry.
     return {"title": f"Calyps'HOME ({data[CONF_HOST]})"}
