@@ -1,6 +1,7 @@
 """Regressions found by the Codex review of the shared coordinator."""
 import asyncio
 import gc
+import threading
 import time
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
@@ -277,6 +278,36 @@ async def test_unload_is_bounded_and_forces_the_close(hass, box):  # noqa: F811
     await hass.async_block_till_done()
     assert box.reads == 1
     api.session.close.assert_called_once()
+
+
+async def test_unload_returns_even_if_the_executor_is_saturated(hass, box):  # noqa: F811
+    """A saturated shared executor must not hold the unload past HA's 10 s."""
+    from custom_components.calypshome import coordinator as coordinator_module
+
+    entry = await _setup(hass)
+    api = hass.data[DOMAIN][entry.entry_id].api
+    api.session.close = MagicMock(wraps=api.session.close)
+
+    gate = threading.Event()
+    workers = hass.loop._default_executor._max_workers
+    blockers = [hass.async_add_executor_job(gate.wait) for _ in range(workers + 2)]
+    try:
+        started = time.monotonic()
+        with patch.object(coordinator_module, "CLOSE_TOTAL_TIMEOUT", 0.3):
+            assert await hass.config_entries.async_unload(entry.entry_id)
+        assert time.monotonic() - started < 3
+        assert entry.state is ConfigEntryState.NOT_LOADED
+        api.session.close.assert_not_called()  # toujours en file, pas bloquant
+    finally:
+        gate.set()
+        await asyncio.gather(*blockers)
+
+    # La fermeture se termine en arrière-plan, sans nouvelle requête vers la box.
+    reads = box.reads
+    await _until(lambda: api.session.close.called)
+    await hass.async_block_till_done()
+    api.session.close.assert_called_once()
+    assert box.reads == reads
 
 
 async def test_failed_setup_closes_the_session_once(hass, box):  # noqa: F811

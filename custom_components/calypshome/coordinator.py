@@ -16,6 +16,10 @@ from .const import COMMAND_REFRESH_DELAY, DOMAIN, SCAN_INTERVAL_SECONDS
 
 _LOGGER = logging.getLogger(__name__)
 
+# Budget TOTAL (côté asyncio) de la fermeture pendant le déchargement, attente du
+# verrou et file de l'exécuteur partagé comprises. Reste sous le délai de 10 s de HA.
+CLOSE_TOTAL_TIMEOUT = 8
+
 
 class CalypsHomeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     """Read all shutters with ONE request per cycle, shared by every entity.
@@ -116,4 +120,21 @@ class CalypsHomeCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._cancel_delayed_refresh()
         # Attend la requête en cours (au plus CLOSE_LOCK_TIMEOUT, puis ferme de
         # force) : un rechargement ne chevauche pas une requête de l'ancienne entrée.
-        await self.hass.async_add_executor_job(self.api.close)
+        # Toute l'attente est bornée côté asyncio : si l'exécuteur partagé est saturé,
+        # close() peut rester en file. On rend alors la main ; la fermeture se
+        # termine en arrière-plan (elle ne fait aucune requête vers la box).
+        close_job = self.hass.async_add_executor_job(self.api.close)
+        close_job.add_done_callback(self._log_close_result)
+        try:
+            await asyncio.wait_for(asyncio.shield(close_job), CLOSE_TOTAL_TIMEOUT)
+        except asyncio.TimeoutError:
+            _LOGGER.debug(
+                "Session close not finished after %ss: continuing in background",
+                CLOSE_TOTAL_TIMEOUT,
+            )
+
+    @staticmethod
+    def _log_close_result(job: asyncio.Future) -> None:
+        """Consume the outcome of a close that may finish after the unload."""
+        if not job.cancelled() and job.exception() is not None:
+            _LOGGER.debug("Session close failed: %s", job.exception())
